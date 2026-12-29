@@ -392,7 +392,8 @@ class GateTraversal(AircraftControl):
         ac = self.aircraft
         cols = []
         for k, phase in enumerate(self.kinematic.phases):
-            s = guess_states(phase, self.phase_nodes[k], mass=ac.mass, reference_area=ac.S)
+            s = guess_states(phase, self.phase_nodes[k], mass=ac.mass, reference_area=ac.S,
+                             alpha_max=min(np.deg2rad(12), 0.9 * np.deg2rad(self.alpha_limits[1])))
             cols.append(s if k == 0 else s[:, 1:])
         states = np.concatenate(cols, axis=1)
         states[:, 0] = self.x0                       # the initial node is pinned to this exactly

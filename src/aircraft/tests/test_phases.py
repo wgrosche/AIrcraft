@@ -11,7 +11,7 @@ from pathlib import Path
 import casadi as ca
 import numpy as np
 
-from aircraft.config import DATAPATH
+from aircraft.config import DATAPATH, NETWORKPATH
 from aircraft.control.phases import GATE_SOLVER_OPTIONS, Gate, GateTraversal, kinematic_guess, guess_states
 from aircraft.dynamics.aircraft import Aircraft, AircraftOpts
 from aircraft.utils import TrajectoryConfiguration
@@ -49,6 +49,33 @@ class TestDamping(unittest.TestCase):
             x[10 + i] = 1.0
             omega_dot = np.array(aircraft.state_derivative(x, u)).ravel()[10:13]
             self.assertLess(omega_dot[i], 0.0, f"rate {i} is not damped")
+
+
+POLY_PATH = Path(NETWORKPATH) / 'fitted_models_casadi.pkl'
+
+
+@unittest.skipUnless(POLY_PATH.exists(), 'polynomial model file not present')
+class TestPolynomialModel(unittest.TestCase):
+    def test_rebuilt_functions_match_sklearn(self):
+        import warnings
+        from aircraft.dynamics.coefficient_models import _SkipCasadiUnpickler, polynomial_function
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')                       # sklearn version warnings
+            fitted = _SkipCasadiUnpickler(open(POLY_PATH, 'rb')).load()['fitted_models']
+            rng = np.random.default_rng(0)
+            X = np.c_[rng.uniform(400, 3000, 50), rng.uniform(-0.17, 0.17, (50, 2)), rng.uniform(-5, 5, (50, 2))]
+            for name, fit in fitted.items():
+                f = polynomial_function(name, fit)
+                ours = np.array([float(f(x)) for x in X])
+                ref = fit['model'].predict(fit['poly'].transform(X[:, 1:]))
+                np.testing.assert_allclose(ours, ref, atol=1e-12, err_msg=name)
+
+    def test_aircraft_builds_with_poly_model(self):
+        config = TrajectoryConfiguration(json.load(open(CONFIG)))
+        aircraft = Aircraft(opts=AircraftOpts(aircraft_config=config.aircraft, coeff_model_type='poly',
+                                              coeff_model_path=str(POLY_PATH)))
+        xdot = aircraft.state_derivative(X0, np.zeros(aircraft.num_controls))
+        self.assertTrue(np.all(np.isfinite(np.array(xdot))))
 
 
 class TestGate(unittest.TestCase):

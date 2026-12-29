@@ -5,6 +5,7 @@ formulation in aircraft.control.phases.
     python main/control/planes.py                         # F5B-style: x = 150 -> x = 0
     python main/control/planes.py --laps 2                # 150, 0, 150, 0
     python main/control/planes.py --from-config           # gates from problem_definition.json
+    python main/control/planes.py --model poly            # fitted polynomial aerodynamics
 """
 import argparse
 import json
@@ -12,10 +13,19 @@ from pathlib import Path
 
 import numpy as np
 
-from aircraft.config import DATAPATH
+from aircraft.config import DATAPATH, NETWORKPATH
 from aircraft.control.phases import GATE_SOLVER_OPTIONS, Gate, GateTraversal
 from aircraft.dynamics.aircraft import Aircraft, AircraftOpts
 from aircraft.utils import TrajectoryConfiguration
+
+# Default coefficient file and flight envelope [deg] per aerodynamic model. The polynomial fit was
+# trained on alpha, beta in +-10 deg, so it is not trusted outside that range.
+MODELS = {
+    'default': {'path': '', 'alpha': [-20, 20], 'beta': [-10, 10]},
+    'linear': {'path': str(Path(DATAPATH) / 'glider' / 'linearised.csv'), 'alpha': [-20, 20], 'beta': [-10, 10]},
+    'poly': {'path': str(Path(NETWORKPATH) / 'fitted_models_casadi.pkl'), 'alpha': [-10, 10], 'beta': [-10, 10]},
+    'nn': {'path': str(Path(NETWORKPATH) / 'model-dynamics.pth'), 'alpha': [-20, 20], 'beta': [-10, 10]},
+}
 
 
 def main():
@@ -30,11 +40,20 @@ def main():
     parser.add_argument('--substeps', type=int, default=1, help='RK4 substeps per interval (explicit only)')
     parser.add_argument('--altitude', type=float, default=None, help='override the start altitude [m]')
     parser.add_argument('--max-iter', type=int, default=3000)
+    parser.add_argument('--model', default='default', choices=list(MODELS), help='aerodynamic coefficient model')
+    parser.add_argument('--model-path', default=None, help='coefficient file (default depends on --model)')
+    parser.add_argument('--alpha-limits', type=float, nargs=2, default=None, metavar=('MIN', 'MAX'),
+                        help='angle-of-attack bounds [deg] (default depends on --model)')
+    parser.add_argument('--beta-limits', type=float, nargs=2, default=None, metavar=('MIN', 'MAX'),
+                        help='sideslip bounds [deg] (default depends on --model)')
     parser.add_argument('--plot', action='store_true')
     args = parser.parse_args()
 
     config = TrajectoryConfiguration(json.load(open(args.config)))
+    model = MODELS[args.model]
     aircraft = Aircraft(opts=AircraftOpts(aircraft_config=config.aircraft,
+                                          coeff_model_type=args.model,
+                                          coeff_model_path=args.model_path or model['path'],
                                           physical_integration_substeps=args.substeps))
     initial_state = np.array(config.waypoints.initial_state, dtype=float)
     if args.altitude is not None:
@@ -50,6 +69,8 @@ def main():
     solver_options = {**GATE_SOLVER_OPTIONS, 'ipopt': {**GATE_SOLVER_OPTIONS['ipopt'], 'max_iter': args.max_iter}}
     problem = GateTraversal(aircraft=aircraft, gates=gates, initial_state=initial_state,
                             plotting=args.plot,
+                            alpha_limits=args.alpha_limits or model['alpha'],
+                            beta_limits=args.beta_limits or model['beta'],
                             opts={'solver_options': solver_options, 'integration': args.integration,
                                   'dt_max': args.dt_max})
     print("Nodes per phase:", problem.phase_nodes, " guessed durations:", problem.kinematic.durations.round(2))

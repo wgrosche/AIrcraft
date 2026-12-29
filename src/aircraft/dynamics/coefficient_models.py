@@ -112,10 +112,52 @@ class NeuralModel(CoefficientModel):
         outputs[5] += Cn_rudder * 6 * self.aircraft._rudder * np.pi / 180
         return ca.MX(ca.vertcat(outputs.T))
     
+class _SkipCasadi:
+    """Placeholder for pickled CasADi objects that the installed CasADi cannot deserialize."""
+    def __init__(self, *args, **kwargs): pass
+    def __setstate__(self, state): pass
+
+
+class _SkipCasadiUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module.split('.')[0] == 'casadi':
+            return _SkipCasadi
+        return super().find_class(module, name)
+
+
+# Input order of the CasADi coefficient functions (see main/surrogates/polynomial_model.py).
+POLY_INPUTS = ('q', 'alpha', 'beta', 'aileron', 'elevator')
+
+
+def polynomial_function(name: str, fitted: Dict[str, Any], used_features=('alpha', 'beta', 'aileron', 'elevator'),
+                        inputs=POLY_INPUTS) -> ca.Function:
+    """Build f(inputs) = intercept + sum_j coef_j * prod_i x_i^powers_ji from a fitted sklearn polynomial."""
+    x = ca.MX.sym('x', len(inputs))
+    used = ca.vertcat(*[x[inputs.index(f)] for f in used_features])
+    powers = np.asarray(fitted['poly'].powers_, dtype=int)
+    coef = np.asarray(fitted['coef'], dtype=float).ravel()
+    expr = ca.MX(float(np.asarray(fitted['intercept']).ravel()[0]))
+    for weight, row in zip(coef, powers):
+        term = ca.MX(1)
+        for i, p in enumerate(row):
+            if p:
+                term = term * used[i] ** int(p)
+        expr = expr + float(weight) * term
+    return ca.Function(name, [x], [expr])
+
+
 class PolynomialModel(CoefficientModel):
     def __init__(self, poly_path: Union[str, Path], aircraft:Aircraft):
-        with open(poly_path, 'rb') as file:
-            self.fitted_models = pickle.load(file)
+        try:
+            with open(poly_path, 'rb') as file:
+                self.fitted_models = pickle.load(file)
+        except RuntimeError:
+            # The CasADi functions were serialized by a newer CasADi than the one installed.
+            # The pickle also holds the polynomial coefficients, so rebuild the functions from those.
+            with open(poly_path, 'rb') as file:
+                self.fitted_models = _SkipCasadiUnpickler(file).load()
+            self.fitted_models['casadi_functions'] = {
+                k: polynomial_function(k, v) for k, v in self.fitted_models['fitted_models'].items()}
         self.aircraft = aircraft  # to access internal states
 
     def __call__(self, inputs: ca.DM | ca.MX) -> ca.MX:

@@ -23,6 +23,9 @@ class AircraftControl(ControlProblem):
                 # Reuse the existing plotter
                 self.plotter.six_dof = aircraft
         self.control_limits = kwargs.get('control_limits', {"aileron": [-5, 5], "elevator": [-5, 5], "rudder": [-5, 5]})
+        # Flight envelope [deg]; keep it inside the range the coefficient model is valid for.
+        self.alpha_limits = kwargs.get('alpha_limits', [-20, 20])
+        self.beta_limits = kwargs.get('beta_limits', [-10, 10])
         # The aircraft properties build a new ca.Function on every access; build them once instead
         # of three times per node.
         self._v_frd_rel_fn = aircraft.v_frd_rel
@@ -57,10 +60,12 @@ class AircraftControl(ControlProblem):
         #     self.opti.bounded(-np.deg2rad(90), self.aircraft.phi(node.state), np.deg2rad(90)), 
         #     description="Roll constraint")
         self.constraint(
-            self.opti.bounded(-np.deg2rad(10), self._beta_fn(node.state, node.control), np.deg2rad(10)), 
+            self.opti.bounded(np.deg2rad(self.beta_limits[0]), self._beta_fn(node.state, node.control),
+                             np.deg2rad(self.beta_limits[1])), 
             description="Sideslip constraint")
         self.constraint(
-            self.opti.bounded(-np.deg2rad(20), self._alpha_fn(node.state, node.control), np.deg2rad(20)), 
+            self.opti.bounded(np.deg2rad(self.alpha_limits[0]), self._alpha_fn(node.state, node.control),
+                             np.deg2rad(self.alpha_limits[1])), 
             description="Attack constraint")
         self.constraint(node.state[2] < 0, description="Height constraint")
 
