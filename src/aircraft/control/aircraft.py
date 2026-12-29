@@ -14,6 +14,7 @@ class AircraftControl(ControlProblem):
     def __init__(self, *, aircraft: Aircraft, **kwargs) -> None:
         super().__init__(system=aircraft, aircraft=aircraft, **kwargs)
         self.aircraft = aircraft
+        self.plotter = None  # type: ignore[assignment]
         if kwargs.get('plotting', True):
             if not hasattr(self, 'plotter') or self.plotter is None:
                 # Initialize the plotter if it doesn't exist
@@ -22,6 +23,11 @@ class AircraftControl(ControlProblem):
                 # Reuse the existing plotter
                 self.plotter.six_dof = aircraft
         self.control_limits = kwargs.get('control_limits', {"aileron": [-5, 5], "elevator": [-5, 5], "rudder": [-5, 5]})
+        # The aircraft properties build a new ca.Function on every access; build them once instead
+        # of three times per node.
+        self._v_frd_rel_fn = aircraft.v_frd_rel
+        self._alpha_fn = aircraft.alpha
+        self._beta_fn = aircraft.beta
 
         
         
@@ -43,7 +49,7 @@ class AircraftControl(ControlProblem):
 
     def state_constraint(self, node: ControlNode, next: ControlNode) -> None:
         super().state_constraint(node, next)
-        v_rel = self.aircraft.v_frd_rel(node.state, node.control)
+        v_rel = self._v_frd_rel_fn(node.state, node.control)
         self.constraint(
             self.opti.bounded(20**2, ca.dot(v_rel, v_rel), 100**2), # type: ignore[arg-type]
             description="Speed constraint")
@@ -51,10 +57,10 @@ class AircraftControl(ControlProblem):
         #     self.opti.bounded(-np.deg2rad(90), self.aircraft.phi(node.state), np.deg2rad(90)), 
         #     description="Roll constraint")
         self.constraint(
-            self.opti.bounded(-np.deg2rad(10), self.aircraft.beta(node.state, node.control), np.deg2rad(10)), 
+            self.opti.bounded(-np.deg2rad(10), self._beta_fn(node.state, node.control), np.deg2rad(10)), 
             description="Sideslip constraint")
         self.constraint(
-            self.opti.bounded(-np.deg2rad(20), self.aircraft.alpha(node.state, node.control), np.deg2rad(20)), 
+            self.opti.bounded(-np.deg2rad(20), self._alpha_fn(node.state, node.control), np.deg2rad(20)), 
             description="Attack constraint")
         self.constraint(node.state[2] < 0, description="Height constraint")
 

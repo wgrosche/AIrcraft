@@ -1,0 +1,140 @@
+"""
+Tests for the non-dimensional damping fix and the multi-phase gate formulation.
+
+The full solve is slow (minutes); it only runs with AIRCRAFT_SLOW_TESTS=1.
+"""
+import json
+import os
+import unittest
+from pathlib import Path
+
+import casadi as ca
+import numpy as np
+
+from aircraft.config import DATAPATH
+from aircraft.control.phases import GATE_SOLVER_OPTIONS, Gate, GateTraversal, kinematic_guess, guess_states
+from aircraft.dynamics.aircraft import Aircraft, AircraftOpts
+from aircraft.utils import TrajectoryConfiguration
+
+CONFIG = Path(DATAPATH) / 'glider' / 'problem_definition.json'
+X0 = np.array([0, 0, -200, 50, 0, 0, 0, 0, 0, 1, 0, 0, 0], dtype=float)
+
+
+def make_aircraft(substeps=1):
+    config = TrajectoryConfiguration(json.load(open(CONFIG)))
+    return Aircraft(opts=AircraftOpts(aircraft_config=config.aircraft, physical_integration_substeps=substeps)), config
+
+
+def max_eig(aircraft, speed):
+    J = ca.Function('J', [aircraft.state, aircraft.control],
+                    [ca.jacobian(aircraft.state_derivative(aircraft.state, aircraft.control), aircraft.state)])
+    x = X0.copy()
+    x[3] = speed
+    return np.max(np.abs(np.linalg.eigvals(np.array(J(x, np.zeros(aircraft.num_controls))))))
+
+
+class TestDamping(unittest.TestCase):
+    def test_stiffness_scales_linearly_with_speed(self):
+        aircraft, _ = make_aircraft()
+        e30, e60 = max_eig(aircraft, 30), max_eig(aircraft, 60)
+        # dimensional damping gave ~V^2 scaling (ratio 4); non-dimensional gives ~V (ratio 2)
+        self.assertAlmostEqual(e60 / e30, 2.0, delta=0.3)
+        self.assertLess(max_eig(aircraft, 50), 60.0)
+
+    def test_damping_opposes_rates(self):
+        aircraft, _ = make_aircraft()
+        u = np.zeros(aircraft.num_controls)
+        for i in range(3):
+            x = X0.copy()
+            x[10 + i] = 1.0
+            omega_dot = np.array(aircraft.state_derivative(x, u)).ravel()[10:13]
+            self.assertLess(omega_dot[i], 0.0, f"rate {i} is not damped")
+
+
+class TestGate(unittest.TestCase):
+    def test_constructors(self):
+        g = Gate.plane('x', 150, direction=1)
+        self.assertTrue(g.is_plane)
+        self.assertEqual(g.axes, [0])
+        p = Gate.point([1, 2, 3], tolerance=2.0)
+        self.assertFalse(p.is_plane)
+        self.assertAlmostEqual(p.error(np.array([1, 2, 5])), 2.0)
+        with self.assertRaises(ValueError):
+            Gate({0: 1.0, 1: 2.0}, direction=1)      # direction needs a single-axis gate
+        with self.assertRaises(ValueError):
+            Gate.plane('x', 0, direction=2)
+
+    def test_from_config(self):
+        _, config = make_aircraft()
+        gates = Gate.from_config(config)
+        raw = json.load(open(CONFIG))['waypoints']
+        self.assertEqual(len(gates), len(raw['waypoints']))
+        self.assertEqual(gates[0].axes, sorted(raw['waypoint_indices']))
+        np.testing.assert_allclose(gates[0].values, np.array(raw['waypoints'][0])[raw['waypoint_indices']])
+
+
+class TestKinematicGuess(unittest.TestCase):
+    def test_reaches_planes_in_order(self):
+        gates = [Gate.plane('x', 150, direction=1), Gate.plane('x', 0, direction=-1)]
+        kg = kinematic_guess(gates, X0)
+        self.assertEqual(len(kg.phases), 2)
+        self.assertAlmostEqual(kg.phases[0]['p'][-1][0], 150.0, places=6)
+        self.assertAlmostEqual(kg.phases[1]['p'][-1][0], 0.0, places=6)
+        self.assertAlmostEqual(kg.durations[0], 150.0 / 50.0 / np.cos(np.arctan(0.1)), delta=0.05)
+
+    def test_states_are_consistent_with_model(self):
+        aircraft, _ = make_aircraft()
+        kg = kinematic_guess([Gate.plane('x', 150, direction=1), Gate.plane('x', 0, direction=-1)], X0)
+        s = guess_states(kg.phases[1], 60, mass=aircraft.mass, reference_area=aircraft.S)
+        u = np.zeros(aircraft.num_controls)
+        np.testing.assert_allclose(np.linalg.norm(s[6:10], axis=0), 1.0, atol=1e-9)
+        beta = np.array([float(aircraft.beta(s[:, i], u)) for i in range(s.shape[1])])
+        self.assertLess(np.max(np.abs(beta)), np.deg2rad(1.0))   # coordinated turn
+
+
+class TestGateTraversalSetup(unittest.TestCase):
+    def setUp(self):
+        self.aircraft, _ = make_aircraft()
+        self.gates = [Gate.plane('x', 150, direction=1), Gate.plane('x', 0, direction=-1)]
+        self.problem = GateTraversal(aircraft=self.aircraft, gates=self.gates, initial_state=X0, plotting=False)
+        self.guess = self.problem.initialise()
+        self.problem.setup(self.guess)
+
+    def test_phase_layout(self):
+        pb = self.problem
+        self.assertEqual(pb.num_nodes, sum(pb.phase_nodes))
+        self.assertAlmostEqual(pb.opts['dt_max'], pb.opts['trapezoidal_dt_max'])
+        for k, i in enumerate(pb.phase_end):
+            self.assertAlmostEqual(self.guess[0, i], self.gates[k].values[0], places=6)
+        np.testing.assert_allclose(self.guess[:13, 0], X0)
+
+    def test_time_grid_uses_phase_durations(self):
+        pb = self.problem
+        T = np.array([2.0, 7.0])
+        f = ca.Function('t', [pb.T], [pb.times, pb.time])
+        times, total = (np.array(v).ravel() for v in f(T))
+        self.assertAlmostEqual(float(total[0]), 9.0)
+        self.assertAlmostEqual(times[pb.phase_end[0] - 1], 2.0)
+        self.assertAlmostEqual(times[-1], 9.0)
+
+
+@unittest.skipUnless(os.environ.get('AIRCRAFT_SLOW_TESTS'), "set AIRCRAFT_SLOW_TESTS=1 to run the full solve")
+class TestGateTraversalSolve(unittest.TestCase):
+    def test_two_planes(self):
+        aircraft, _ = make_aircraft()
+        gates = [Gate.plane('x', 150, direction=1), Gate.plane('x', 0, direction=-1)]
+        opts = {'solver_options': {**GATE_SOLVER_OPTIONS,
+                                   'ipopt': {**GATE_SOLVER_OPTIONS['ipopt'], 'print_level': 0}}}
+        pb = GateTraversal(aircraft=aircraft, gates=gates, initial_state=X0, plotting=False, opts=opts)
+        pb.setup(pb.initialise())
+        result = pb.solution(pb.solve())
+        self.assertTrue(result['success'])
+        np.testing.assert_array_less(result['gate_errors'], 1e-4)
+        self.assertLess(result['total_time'], pb.kinematic.durations.sum())
+        check = pb.check_dynamics(result)
+        self.assertLess(check['max_position_defect'], 0.5)
+        self.assertLess(check['max_velocity_defect'], 2.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

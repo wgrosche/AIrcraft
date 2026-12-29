@@ -45,9 +45,18 @@ class DefaultModel(CoefficientModel):
     def __call__(self, inputs: ca.DM | ca.MX) -> ca.MX:
 
         _, alpha, beta, aileron, elevator = ca.vertsplit(inputs)
-        
-        p, q, r = ca.vertsplit(self.aircraft._omega_frd_ned)
-        
+
+        a = self.aircraft
+        p, q, r = ca.vertsplit(a._omega_frd_ned)
+
+        # Non-dimensional body rates: p_hat = p b / 2V, q_hat = q c / 2V, r_hat = r b / 2V.
+        # Using dimensional rates here makes the damping moments scale with V^2 instead of V,
+        # which made the dynamics stiff (|eig| ~ 240/s at 50 m/s) and forced dt <~ 0.01 s.
+        V = ca.fmax(a._airspeed, 1.0)
+        p_hat = p * a.b / (2 * V)
+        q_hat = q * a.c / (2 * V)
+        r_hat = r * a.b / (2 * V)
+
         # Constants for control surface effectiveness
         CD0 = 0.02
         CD_alpha = 0.3
@@ -58,22 +67,22 @@ class DefaultModel(CoefficientModel):
         CY_beta = -0.98
 
         Cl_aileron = 0.08
-        Cl_p = -0.05  # roll damping
+        Cl_p = -0.45  # roll damping (per p_hat), typical for a straight wing
 
         Cm_elevator = -1.2
-        Cm_q = -.5  # pitch damping
+        Cm_q = -15.0  # pitch damping (per q_hat), tail volume ~0.5, tail arm ~4 chords
 
         Cn_rudder = -0.1
-        Cn_r = -0.05  # yaw damping
+        Cn_r = -0.12  # yaw damping (per r_hat)
 
         # Core coefficient calculations
         CD = CD0 + CD_alpha * alpha**2
         CL = CL0 + CL_alpha * alpha
         CY = CY_beta * beta
 
-        Cl = Cl_aileron * 4 * aileron  * np.pi / 180+ Cl_p * p
-        Cm = Cm_elevator * 5 * elevator  * np.pi / 180 + Cm_q * q
-        Cn = Cn_rudder * 6 * self.aircraft._rudder * np.pi / 180 + Cn_r * r
+        Cl = Cl_aileron * 4 * aileron  * np.pi / 180 + Cl_p * p_hat
+        Cm = Cm_elevator * 5 * elevator  * np.pi / 180 + Cm_q * q_hat
+        Cn = Cn_rudder * 6 * a._rudder * np.pi / 180 + Cn_r * r_hat
 
         return ca.MX(ca.vertcat(-CD, CY, -CL, Cl, Cm, Cn))
     
