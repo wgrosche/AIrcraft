@@ -290,7 +290,41 @@ DEFAULT_OPTS = {
     'w_control_rate': 1e-2,
     'bank_max_guess': np.deg2rad(75),
     'glide_ratio_guess': 10.0,
+    # Variable scaling: the optimiser sees x / scale, so positions (hundreds of m), velocities
+    # (tens of m/s), quaternions and rates are all O(1). Dynamics defects are scaled the same way.
+    'scaling': True,
+    'state_scale': [100.0] * 3 + [50.0] * 3 + [1.0] * 4 + [np.pi] * 3,
+    'surface_scale': 5.0,       # deg; aileron, elevator, rudder (other controls: 1)
+    # IPOPT barrier start when warm-started. The default (0.1) pushes a good guess away from its
+    # active bounds; a smaller value keeps more of it. None: leave the solver options alone.
+    'warm_start_mu_init': 1e-3,
 }
+
+
+def _phase_slices(result: dict) -> list:
+    """Node index ranges [start, end] of each phase in a GateTraversal.solution() result."""
+    ends = [int(i) for i in result['gate_nodes']]
+    return list(zip([0] + ends[:-1], ends))
+
+
+def resample_phase(result: dict, k: int, num_nodes: int) -> tuple:
+    """
+    Resample phase k of a previous solution onto num_nodes uniform intervals.
+
+    Returns (states (13, num_nodes + 1), controls (n_u, num_nodes)) on the normalised phase time,
+    so a phase can be reused with a different node count.
+    """
+    a, b = _phase_slices(result)[k]
+    t = np.asarray(result['times'][a:b + 1], dtype=float)
+    tau = (t - t[0]) / (t[-1] - t[0])
+    tau_new = np.linspace(0.0, 1.0, num_nodes + 1)
+    X = np.asarray(result['state'])[:, a:b + 1]
+    states = np.stack([np.interp(tau_new, tau, row) for row in X])
+    q = states[6:10]
+    states[6:10] = q / np.linalg.norm(q, axis=0, keepdims=True)
+    U = np.asarray(result['control'])[:, a:b]          # zero-order hold on [tau_i, tau_i+1)
+    controls = np.stack([np.interp(tau_new[:-1], tau[:-1], row) for row in U])
+    return states, controls
 
 
 class GateTraversal(AircraftControl):
@@ -303,11 +337,15 @@ class GateTraversal(AircraftControl):
         initial_state: 13-dim start state (p, v, q_xyzw, omega).
         nodes_per_phase: optional fixed node counts; otherwise ceil(T_guess / dt_target).
         opts: overrides for DEFAULT_OPTS and base-class options (solver_options, ...).
-        control_limits, plotting: forwarded to AircraftControl.
+        warm_start: a previous solution() result. Its first min(K_prev, K) phases are reused as the
+            guess (resampled to this problem's grid), e.g. from another aerodynamic model, a coarser
+            grid, or fewer gates. Remaining phases are guessed kinematically from its final state.
+        control_limits, alpha_limits, beta_limits, plotting: forwarded to AircraftControl.
     """
 
     def __init__(self, *, aircraft: Aircraft, gates: Sequence[Gate], initial_state: Sequence[float],
-                 nodes_per_phase: Optional[Sequence[int]] = None, opts: Optional[dict] = None, **kwargs):
+                 nodes_per_phase: Optional[Sequence[int]] = None, opts: Optional[dict] = None,
+                 warm_start: Optional[dict] = None, **kwargs):
         if len(gates) == 0:
             raise ValueError("need at least one gate")
         opts = {**DEFAULT_OPTS, **(opts or {})}
@@ -323,9 +361,28 @@ class GateTraversal(AircraftControl):
         if x0.shape[0] != 13:
             raise ValueError(f"initial_state must have 13 entries, got {x0.shape[0]}")
 
-        self.kinematic = kinematic_guess(self.gates, x0, bank_max=opts['bank_max_guess'],
-                                         glide_ratio=opts['glide_ratio_guess'])
-        T_guess = self.kinematic.durations
+        self.warm_start = warm_start
+        self.num_warm_phases = 0 if warm_start is None else min(len(warm_start['phase_durations']), len(gates))
+        T_guess = np.zeros(0)
+        x_kin = x0
+        if self.num_warm_phases:
+            T_guess = np.asarray(warm_start['phase_durations'], dtype=float)[:self.num_warm_phases]
+            x_kin = np.asarray(warm_start['state'])[:, int(warm_start['gate_nodes'][self.num_warm_phases - 1])]
+        self.kinematic = None
+        if self.num_warm_phases < len(gates):
+            self.kinematic = kinematic_guess(self.gates[self.num_warm_phases:], x_kin,
+                                             bank_max=opts['bank_max_guess'],
+                                             glide_ratio=opts['glide_ratio_guess'])
+            T_guess = np.concatenate([T_guess, self.kinematic.durations])
+        self.T_guess = T_guess
+
+        if opts['scaling']:
+            opts.setdefault('scale_state', list(opts['state_scale']))
+            opts.setdefault('scale_control', [opts['surface_scale']] * 3 + [1.0] * (aircraft.num_controls - 3))
+        if warm_start is not None and opts['warm_start_mu_init'] is not None:
+            so = dict(opts['solver_options'])
+            so['ipopt'] = {**so.get('ipopt', {}), 'mu_init': opts['warm_start_mu_init']}
+            opts['solver_options'] = so
         if nodes_per_phase is None:
             nodes_per_phase = [max(opts['min_nodes'], int(np.ceil(T / opts['dt_target']))) for T in T_guess]
         if len(nodes_per_phase) != len(self.gates):
@@ -339,7 +396,10 @@ class GateTraversal(AircraftControl):
         self.x0 = x0
 
         K = len(self.gates)
-        self.T = self.opti.variable(K)
+        T_scale = np.maximum(T_guess, 0.1) if opts['scaling'] else np.ones(K)
+        self.T_scale = T_scale
+        self.T_var = self.opti.variable(K)                  # decision variable: T = T_scale * T_var
+        self.T = ca.DM(T_scale) * self.T_var
         self.phase_dt = [self.T[k] / self.phase_nodes[k] for k in range(K)]
         for k in range(K):
             N = self.phase_nodes[k]
@@ -390,18 +450,28 @@ class GateTraversal(AircraftControl):
     def initialise(self) -> np.ndarray:
         """Full (state + control) x (num_nodes + 1) guess from the kinematic path."""
         ac = self.aircraft
-        cols = []
-        for k, phase in enumerate(self.kinematic.phases):
-            s = guess_states(phase, self.phase_nodes[k], mass=ac.mass, reference_area=ac.S,
-                             alpha_max=min(np.deg2rad(12), 0.9 * np.deg2rad(self.alpha_limits[1])))
+        cols, ucols = [], []
+        for k in range(len(self.gates)):
+            N = self.phase_nodes[k]
+            if k < self.num_warm_phases:
+                s, u = resample_phase(self.warm_start, k, N)
+            else:
+                phase = self.kinematic.phases[k - self.num_warm_phases]
+                s = guess_states(phase, N, mass=ac.mass, reference_area=ac.S,
+                                 alpha_max=min(np.deg2rad(12), 0.9 * np.deg2rad(self.alpha_limits[1])))
+                u = np.zeros((self.control_dim, N))
             cols.append(s if k == 0 else s[:, 1:])
+            ucols.append(u)
         states = np.concatenate(cols, axis=1)
+        controls = np.concatenate(ucols, axis=1)
         states[:, 0] = self.x0                       # the initial node is pinned to this exactly
         for i in range(1, states.shape[1]):          # q and -q are the same attitude: keep q continuous
             if np.dot(states[6:10, i], states[6:10, i - 1]) < 0:
                 states[6:10, i] *= -1
         guess = np.zeros((self.state_dim + self.control_dim, self.num_nodes + 1))
         guess[:self.state_dim] = states
+        guess[self.state_dim:, :-1] = controls
+        guess[self.state_dim:, -1] = controls[:, -1]
         return guess
 
     def solution(self, sol) -> dict:

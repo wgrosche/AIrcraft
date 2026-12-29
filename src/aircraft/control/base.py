@@ -223,7 +223,11 @@ class ControlProblem(ABC):
         super().__init__()#**kwargs)
 
     def _scale_variable(self, var, scale):
-        return ca.MX(scale) * var if scale else var
+        return ca.MX(scale) * var if scale is not None else var
+
+    def _scaled_defect(self, defect):
+        """Express a state defect in the same units as the scaled state variables."""
+        return defect / ca.DM(self.scale_state) if self.scale_state is not None else defect
 
     def constraint(self, expr, description=None) -> None:
         """
@@ -286,17 +290,17 @@ class ControlProblem(ABC):
         # print(node.progress.is_symbolic())
         if self.opts.get('integration', 'explicit') == 'explicit':
             next_state = self.dynamics(node.state, node.control, dt_i)
-            self.constraint(next.state - next_state == 0, description=f"state dynamics constraint at node {node.index}")
+            self.constraint(self._scaled_defect(next.state - next_state) == 0, description=f"state dynamics constraint at node {node.index}")
 
         elif self.opts.get('integration', 'explicit') == 'implicit':
             next_state = node.state + dt_i * self.x_dot(next.state, node.control)
-            self.constraint(next.state - next_state == 0, description=f"state dynamics constraint at node {node.index}")
+            self.constraint(self._scaled_defect(next.state - next_state) == 0, description=f"state dynamics constraint at node {node.index}")
 
         elif self.opts.get('integration', 'explicit') == 'trapezoidal':
             # A-stable, second order; control held constant over the interval
             next_state = node.state + dt_i / 2 * (self.x_dot(node.state, node.control)
                                                   + self.x_dot(next.state, node.control))
-            self.constraint(next.state - next_state == 0, description=f"state dynamics constraint at node {node.index}")
+            self.constraint(self._scaled_defect(next.state - next_state) == 0, description=f"state dynamics constraint at node {node.index}")
         else:
             raise NotImplementedError("Must choose integration mode from ['implicit', 'explicit', 'trapezoidal']")
         

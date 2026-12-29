@@ -26,8 +26,20 @@ print(result['total_time'], result['gate_times'])
 print(problem.check_dynamics(result))    # local integration defects per interval
 ```
 
-Example script: `python main/control/planes.py --laps 1` (`--from-config` uses the waypoints in
-`data/glider/problem_definition.json`, `--altitude` overrides the start height).
+A previous result can seed a new solve: `GateTraversal(..., warm_start=result)` reuses its phases
+(resampled to the new grid) and guesses any extra gates kinematically from where it ended. Use it
+to switch aerodynamic model, refine the grid, or add gates. State, control and phase-duration
+variables are scaled to O(1) by default (`opts={'scaling': False}` turns this off).
+
+Example script: `python main/control/planes.py --laps 1`. Options:
+
+- `--from-config`: use the waypoints in `data/glider/problem_definition.json` as gates.
+- `--altitude`: override the start height.
+- `--model {default,linear,poly,nn}`: choose the aerodynamic model. With `poly`, α and β are
+  limited to the ±10° training range.
+- `--warm-start-model default`: solve with that model first, then warm-start the `--model` solve.
+- `--incremental 2`: solve the first lap first, then add the following laps.
+- `--plot`: plot the trajectory.
 
 
 

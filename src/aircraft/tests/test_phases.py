@@ -138,11 +138,52 @@ class TestGateTraversalSetup(unittest.TestCase):
     def test_time_grid_uses_phase_durations(self):
         pb = self.problem
         T = np.array([2.0, 7.0])
-        f = ca.Function('t', [pb.T], [pb.times, pb.time])
-        times, total = (np.array(v).ravel() for v in f(T))
+        f = ca.Function('t', [pb.T_var], [pb.times, pb.time])
+        times, total = (np.array(v).ravel() for v in f(T / pb.T_scale))
         self.assertAlmostEqual(float(total[0]), 9.0)
         self.assertAlmostEqual(times[pb.phase_end[0] - 1], 2.0)
         self.assertAlmostEqual(times[-1], 9.0)
+
+
+    def test_state_variables_are_scaled(self):
+        pb = self.problem
+        self.assertEqual(list(pb.scale_state), pb.opts['state_scale'])
+        # decision variables enter the state through the scale: d state / d var = scale
+        v = pb.opti.x
+        J = ca.Function('J', [v], [ca.jacobian(pb.state[:, 1], v)])(np.zeros(v.shape))
+        self.assertAlmostEqual(float(ca.mmax(ca.fabs(J[0, :]))), 100.0)
+
+    def fake_result(self, pb, guess):
+        """A solution()-shaped dict built from a guess, standing in for a previous solve."""
+        dts = np.repeat(pb.T_guess / np.array(pb.phase_nodes), pb.phase_nodes)
+        return {'phase_durations': pb.T_guess, 'gate_nodes': [int(i) for i in pb.phase_end],
+                'times': np.concatenate([[0.0], np.cumsum(dts)]),
+                'state': guess[:13], 'control': guess[13:, :-1] + 1.0}
+
+    def test_warm_start_reuses_previous_phases(self):
+        prev = self.fake_result(self.problem, self.guess)
+        aircraft, _ = make_aircraft()
+        pb = GateTraversal(aircraft=aircraft, gates=self.problem.gates, initial_state=X0, plotting=False,
+                           warm_start=prev, opts={'dt_max': 0.06})         # different node counts
+        self.assertNotEqual(pb.phase_nodes, self.problem.phase_nodes)
+        guess = pb.initialise()
+        for k in range(2):                                                 # gate states carried over
+            np.testing.assert_allclose(guess[:6, pb.phase_end[k]], self.guess[:6, self.problem.phase_end[k]],
+                                       atol=1e-9)
+        np.testing.assert_allclose(guess[13:16], 1.0)                      # controls carried over
+        np.testing.assert_allclose(np.linalg.norm(guess[6:10], axis=0), 1.0)
+        self.assertEqual(pb.solver_opts['ipopt']['mu_init'], pb.opts['warm_start_mu_init'])
+
+    def test_warm_start_prefix_then_kinematic(self):
+        aircraft, _ = make_aircraft()
+        one = GateTraversal(aircraft=aircraft, gates=self.problem.gates[:1], initial_state=X0, plotting=False)
+        prev = self.fake_result(one, one.initialise())
+        pb = GateTraversal(aircraft=aircraft, gates=self.problem.gates, initial_state=X0, plotting=False,
+                           warm_start=prev)
+        self.assertEqual(pb.num_warm_phases, 1)
+        guess = pb.initialise()
+        self.assertGreater(guess[0, pb.phase_end[0]], 149.9)              # gate 0 from the warm start
+        self.assertLess(guess[0, pb.phase_end[1]], 0.1)                   # gate 1 from the kinematic guess
 
 
 @unittest.skipUnless(os.environ.get('AIRCRAFT_SLOW_TESTS'), "set AIRCRAFT_SLOW_TESTS=1 to run the full solve")
@@ -157,7 +198,7 @@ class TestGateTraversalSolve(unittest.TestCase):
         result = pb.solution(pb.solve())
         self.assertTrue(result['success'])
         np.testing.assert_array_less(result['gate_errors'], 1e-4)
-        self.assertLess(result['total_time'], pb.kinematic.durations.sum())
+        self.assertLess(result['total_time'], pb.T_guess.sum())
         check = pb.check_dynamics(result)
         self.assertLess(check['max_position_defect'], 0.5)
         self.assertLess(check['max_velocity_defect'], 2.0)
