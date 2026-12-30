@@ -34,6 +34,10 @@ default_solver_options = {'ipopt': {'max_iter': 10000,
                                     'mumps_pivtol': 1e-4,           # Pivot tolerance (can help with numerical stability)
                                     'mumps_pivtolmax': 1e-2,        # Maximum pivot tolerance
                                     'mumps_permuting_scaling': 7,   # Use a more robust scaling strategy
+                                    # METIS ordering (5, and 7 = auto, which picks METIS for large
+                                    # systems) aborts the process in this environment's MUMPS for
+                                    # NLPs above ~200 nodes; AMF ordering is safe.
+                                    'mumps_pivot_order': 2,
                                     'max_cpu_time': 1e4,             # Increase the maximum CPU time
                                     'print_level': 5,
                                     "nlp_scaling_method": "gradient-based",  # or "user-scaling" if you provide scale factors
